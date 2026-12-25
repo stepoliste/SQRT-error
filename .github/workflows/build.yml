@@ -1,0 +1,122 @@
+name: Build
+
+# Push on main: builds Mac + Windows (downloadable from the Actions tab).
+# Publishing a GitHub Release (new tag vX.Y.Z) builds and attaches the two zips to it.
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Publish a release with this tag (e.g. v1.0.0). Leave empty for a test build.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  TARGET: SqrtError
+  PRODUCT: SQRT error
+  SLUG: SQRT-error
+  CMAKE_FLAGS: -DSQER_COPY_PLUGIN=OFF -DSQER_BUILD_TESTS=OFF
+  EXTRA_FILES: ''
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-15 }
+          - { name: Windows, os: windows-2022 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Version
+        env:
+          REL_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ -n "$REL_TAG" ]]; then V="$REL_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME}"
+          else V="build-${GITHUB_SHA::7}"; fi
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+
+      - name: Configure (macOS, universal arm64 + x86_64)
+        if: runner.os == 'macOS'
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" $CMAKE_FLAGS
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64 $CMAKE_FLAGS
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: cmake --build build --config Release --parallel 4 --target ${TARGET}_AU ${TARGET}_VST3 ${TARGET}_Standalone
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: cmake --build build --config Release --parallel 4 --target ${TARGET}_VST3 ${TARGET}_Standalone
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          A="build/${TARGET}_artefacts/Release"
+          D="dist/$PRODUCT"
+          mkdir -p "$D"
+          cp -R "$A/AU/$PRODUCT.component" "$A/VST3/$PRODUCT.vst3" "$A/Standalone/$PRODUCT.app" "$D/"
+          for b in "$D/$PRODUCT.component" "$D/$PRODUCT.vst3" "$D/$PRODUCT.app"; do
+            codesign --force --deep --sign - "$b"      # ad-hoc signature (needed on Apple Silicon)
+            lipo -info "$b/Contents/MacOS/"* || true
+          done
+          cp packaging/README-macOS.txt "$D/"
+          for f in $EXTRA_FILES; do cp "$f" "$D/"; done
+          ditto -c -k --sequesterRsrc --keepParent "$D" "dist/${SLUG}-${VERSION}-macOS.zip"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          A="build/${TARGET}_artefacts/Release"
+          D="dist/$PRODUCT"
+          mkdir -p "$D"
+          cp -R "$A/VST3/$PRODUCT.vst3" "$D/"
+          cp "$A/Standalone/$PRODUCT.exe" "$D/"
+          cp packaging/README-Windows.txt "$D/"
+          for f in $EXTRA_FILES; do cp "$f" "$D/"; done
+          cd dist && 7z a -tzip "${SLUG}-${VERSION}-Windows.zip" "$PRODUCT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.SLUG }}-${{ matrix.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'release' || inputs.release_tag != ''
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          ls -l dist
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.zip --repo "$GITHUB_REPOSITORY" --clobber
+            exit 0
+          fi
+          gh release create "$TAG" dist/*.zip --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$PRODUCT $TAG" \
+            --notes "Download the zip for your system (macOS universal Intel + Apple Silicon, or Windows 64-bit). Installation steps are in the README file inside the zip."
