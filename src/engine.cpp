@@ -189,7 +189,7 @@ void Engine::master (Frame* wet, int n, double beat)
     const float slew = 1.0f / (0.02f * (float) sr);
     const bool useLow = params.lowCut > 20.5f, useHigh = params.highCut < 19900.0f;
     const float gl = (float) std::tan (M_PI * std::min (0.45, params.lowCut / sr)), gh = (float) std::tan (M_PI * std::min (0.45, params.highCut / sr));
-    constexpr float k = 1.41421356f;
+    static constexpr float k = 1.41421356f;   // static: MSVC cannot use a local constexpr in a capture-less lambda
     auto svf = [] (Svf& f, int ch, float x, float g, bool highpass)
     {
         const float a1 = 1.0f / (1.0f + g * (g + k));
